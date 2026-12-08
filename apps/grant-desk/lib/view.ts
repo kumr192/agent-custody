@@ -1,11 +1,4 @@
-export type ToolName = "stripe.refund" | "stripe.payout" | "customer.lookup";
-
-export type Customer = {
-  id: string;
-  name: string;
-  email: string;
-  verified: boolean;
-};
+export type ToolName = "Bash" | "Read" | "WebFetch";
 
 export type CheckRow = {
   name: string;
@@ -27,8 +20,6 @@ export type DeskInfo = {
   expiresAt: string;
   policy: string;
   issuerKeyid: string;
-  limitPence: number;
-  customers: Customer[];
   logSize: number;
   sample: true;
 };
@@ -42,13 +33,13 @@ export type ReceiptView = {
   detail: string;
   checks: CheckRow[];
   fields: FieldRow[];
-  hasAmount: boolean;
+  hasCommand: boolean;
   logSize: number;
   bundle: unknown;
 };
 
 export type ActInput = {
   tool: ToolName;
-  customerId?: string;
-  amountPence?: number;
+  command?: string;
+  path?: string;
 };

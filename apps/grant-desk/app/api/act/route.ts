@@ -5,29 +5,24 @@ import type { ActInput, ToolName } from "@/lib/view";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const TOOLS = new Set<ToolName>(["stripe.refund", "stripe.payout", "customer.lookup"]);
-const CUSTOMER = /^cust_[a-z0-9_]{1,40}$/;
+const TOOLS = new Set<ToolName>(["Bash", "Read", "WebFetch"]);
+const PATH = /^(README\.md|package\.json)$/;
 
 function inputOf(body: unknown): ActInput | string {
   if (!body || typeof body !== "object" || Array.isArray(body)) return "The body must be a JSON object.";
   const record = body as Record<string, unknown>;
-  if (typeof record.tool !== "string" || !TOOLS.has(record.tool as ToolName)) return "Choose a refund, a payout, or a customer lookup.";
+  if (typeof record.tool !== "string" || !TOOLS.has(record.tool as ToolName)) return "Choose Bash, Read, or WebFetch.";
   const tool = record.tool as ToolName;
-  let customerId: string | undefined;
-  if (record.customerId !== undefined) {
-    if (typeof record.customerId !== "string" || !CUSTOMER.test(record.customerId)) return "Customer ids look like cust_123.";
-    customerId = record.customerId;
+  if (tool === "WebFetch") return { tool };
+  if (tool === "Read") {
+    if (typeof record.path !== "string" || !PATH.test(record.path)) return "Read README.md or package.json.";
+    return { tool, path: record.path };
   }
-  if (tool !== "stripe.payout" && !customerId) return "Name the customer.";
-  let amountPence: number | undefined;
-  if (record.amountPence !== undefined) {
-    if (typeof record.amountPence !== "number" || !Number.isInteger(record.amountPence) || record.amountPence < 0 || record.amountPence > 100_000_000) {
-      return "Amount must be a whole number of pence, up to £1,000,000.";
-    }
-    amountPence = record.amountPence;
-  }
-  if (tool !== "customer.lookup" && amountPence === undefined) return "Name the amount in pence.";
-  return { tool, ...(customerId ? { customerId } : {}), ...(amountPence !== undefined ? { amountPence } : {}) };
+  if (typeof record.command !== "string") return "Name the command.";
+  const command = record.command;
+  if (command.length < 1 || command.length > 180) return "The command must be 1 to 180 characters.";
+  if (/[\u0000-\u001f\u007f]/.test(command)) return "The command cannot contain control characters.";
+  return { tool, command };
 }
 
 export async function POST(request: Request): Promise<Response> {

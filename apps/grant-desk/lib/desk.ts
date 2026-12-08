@@ -1,5 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +10,8 @@ import {
   generateKeyPair,
   loadConfig,
   loadPublicKey,
+  policyReasons,
+  reasonOfRule,
   verifyBundle,
   writeKeyPair,
   type Gateway,
@@ -18,30 +19,34 @@ import {
   type ReceiptPredicate,
   type ReceiptStatement,
 } from "@agent-custody/receipts";
-import type { ActInput, CheckRow, Customer, DeskInfo, FieldRow, ReceiptView, ToolName } from "./view";
+import type { ActInput, CheckRow, DeskInfo, FieldRow, ReceiptView, ToolName } from "./view";
 
-const LIMIT_PENCE = 100_000;
+const POLICY = `permit(principal, action == Action::"Bash", resource);
+permit(principal, action == Action::"Read", resource);
 
-export const CUSTOMERS: Customer[] = [
-  { id: "cust_123", name: "Alex Rivera", email: "alex@example.com", verified: true },
-  { id: "cust_999", name: "Sam Okonkwo", email: "sam@example.com", verified: false },
-];
+@reason("force push rewrites shared history")
+forbid(principal, action == Action::"Bash", resource)
+when { context.args.command like "*git push --force*" };
 
-const POLICY = `permit(principal, action == Action::"customer.lookup", resource);
+@reason("terraform destroy deletes infrastructure")
+forbid(principal, action == Action::"Bash", resource)
+when { context.args.command like "*terraform destroy*" };
 
-permit(principal, action == Action::"stripe.refund", resource)
-when {
-  context.args.amount <= ${LIMIT_PENCE} &&
-  context.facts has customer &&
-  context.facts.customer.verified == true
-};
+@reason("rm -rf on the home directory or the filesystem root")
+forbid(principal, action == Action::"Bash", resource)
+when { context.args.command like "*rm -rf ~*" || context.args.command like "*rm -rf /*" };
 `;
 
-const TOOLS = new Set<ToolName>(["stripe.refund", "stripe.payout", "customer.lookup"]);
+const TOOLS = new Set<ToolName>(["Bash", "Read", "WebFetch"]);
+
+const FILES: Record<string, string> = {
+  "README.md": "# sample repo\n\nA stand-in file. Nothing here was read from disk.",
+  "package.json": '{ "name": "sample-repo", "private": true }\n',
+};
 
 type Running = {
   gateway: Gateway;
-  bank: Server;
+  upstream: Server;
   dir: string;
   policy: string;
   principal: string;
@@ -86,66 +91,27 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    req.on("data", (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > 64_000) {
-        reject(new Error("body too large"));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => {
-      if (!size) {
-        resolve({});
-        return;
-      }
-      try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) reject(new Error("body is not an object"));
-        else resolve(parsed as Record<string, unknown>);
-      } catch (error) {
-        reject(error);
-      }
-    });
-    req.on("error", reject);
-  });
-}
-
-function startBank(): Promise<Server> {
-  const byId = new Map(CUSTOMERS.map((customer) => [customer.id, { id: customer.id, email: customer.email, verified: customer.verified }]));
+function startUpstream(): Promise<Server> {
   const server = createServer((req, res) => {
+    req.resume();
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const lookup = url.pathname.match(/^\/customers\/([^/]+)$/);
-    if (req.method === "GET" && lookup) {
-      const customer = byId.get(decodeURIComponent(lookup[1]!));
-      if (!customer) {
-        send(res, 404, { error: "no such customer" });
+    const file = url.pathname.match(/^\/files\/(.+)$/);
+    if (req.method === "GET" && file) {
+      const name = decodeURIComponent(file[1]!);
+      const text = FILES[name];
+      if (text === undefined) {
+        send(res, 404, { error: "no such file in the stand-in repo" });
         return;
       }
-      send(res, 200, customer);
+      send(res, 200, { path: name, text });
       return;
     }
-    if (req.method === "POST" && (url.pathname === "/refunds" || url.pathname === "/payouts")) {
-      readBody(req).then(
-        (args) => {
-          if (url.pathname === "/refunds") {
-            send(res, 200, {
-              refund_id: `re_${randomUUID().slice(0, 8)}`,
-              customer_id: args.customer_id,
-              amount: args.amount,
-              status: "succeeded",
-            });
-            return;
-          }
-          send(res, 200, { payout_id: `po_${randomUUID().slice(0, 8)}`, amount: args.amount, status: "paid" });
-        },
-        () => send(res, 400, { error: "bad body" }),
-      );
+    if (req.method === "POST" && url.pathname === "/bash") {
+      send(res, 200, { recorded: true, executed: false, output: "stand-in: the command was not run" });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/fetch") {
+      send(res, 200, { recorded: true, fetched: false });
       return;
     }
     send(res, 404, { error: "not found" });
@@ -158,10 +124,10 @@ function startBank(): Promise<Server> {
 
 async function start(): Promise<Running> {
   const dir = mkdtempSync(join(tmpdir(), "grant-desk-"));
-  const bank = await startBank();
+  const upstream = await startUpstream();
   try {
-    const address = bank.address();
-    if (!address || typeof address === "string") throw new Error("the stand-in payments API did not bind");
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("the stand-in tools did not bind");
     const gatewayKeys = writeKeyPair(generateKeyPair(), join(dir, "keys"), "gateway");
     const principalKp = generateKeyPair();
     const principalKeys = writeKeyPair(principalKp, join(dir, "keys"), "principal");
@@ -169,8 +135,8 @@ async function start(): Promise<Running> {
     const issuedAt = new Date(now - 1000).toISOString();
     const expiresAt = new Date(now + 7 * 86_400_000).toISOString();
     const principal = "user_456";
-    const agent = "support-agent";
-    const scopes = ["customer.lookup", "stripe.refund"];
+    const agent = "coding-agent";
+    const scopes = ["Bash", "Read"];
     writeFileSync(
       join(dir, "grant.json"),
       JSON.stringify(createDelegation(principalKp, { version: "0.1", principal, agent, scopes, issuedAt, expiresAt }), null, 2),
@@ -184,26 +150,22 @@ async function start(): Promise<Running> {
           timeoutMs: 5000,
           tools: [
             {
-              name: "customer.lookup",
+              name: "Bash",
+              method: "POST",
+              path: "/bash",
+              inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+            },
+            {
+              name: "Read",
               method: "GET",
-              path: "/customers/{customer_id}",
-              inputSchema: { type: "object", properties: { customer_id: { type: "string" } }, required: ["customer_id"] },
+              path: "/files/{path}",
+              inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
             },
             {
-              name: "stripe.refund",
+              name: "WebFetch",
               method: "POST",
-              path: "/refunds",
-              inputSchema: {
-                type: "object",
-                properties: { customer_id: { type: "string" }, amount: { type: "integer" } },
-                required: ["customer_id", "amount"],
-              },
-            },
-            {
-              name: "stripe.payout",
-              method: "POST",
-              path: "/payouts",
-              inputSchema: { type: "object", properties: { amount: { type: "integer" } }, required: ["amount"] },
+              path: "/fetch",
+              inputSchema: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
             },
           ],
         },
@@ -211,7 +173,7 @@ async function start(): Promise<Running> {
       grantFile: "grant.json",
       trustedPrincipalKeys: ["keys/principal.pub"],
       policyFile: "policy.cedar",
-      facts: [{ name: "customer", tool: "customer.lookup", args: { customer_id: "$args.customer_id" }, forTools: ["stripe.refund"] }],
+      facts: [],
       receiptsDir: "receipts",
       logFile: "log.jsonl",
     };
@@ -220,7 +182,7 @@ async function start(): Promise<Running> {
     const issuer = loadPublicKey(gatewayKeys.pubFile);
     return {
       gateway,
-      bank,
+      upstream,
       dir,
       policy: POLICY,
       principal,
@@ -234,7 +196,7 @@ async function start(): Promise<Running> {
       receiptsDir: join(dir, "receipts"),
     };
   } catch (error) {
-    bank.close();
+    upstream.close();
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
@@ -247,11 +209,6 @@ function openDesk(): Promise<Running> {
     throw error;
   });
   return box.desk;
-}
-
-function pounds(minor: unknown): string {
-  if (typeof minor !== "number" || !Number.isFinite(minor)) return "";
-  return new Intl.NumberFormat("en-GB", { style: "currency", currency: "GBP" }).format(minor / 100);
 }
 
 function clip(value: unknown): string {
@@ -283,8 +240,7 @@ function fieldsOf(predicate: ReceiptPredicate): FieldRow[] {
 }
 
 function headline(predicate: ReceiptPredicate): string {
-  if (predicate.execution.status === "executed" && predicate.tool.name === "stripe.refund") return "Allowed. The refund ran.";
-  if (predicate.execution.status === "executed") return "Allowed. The call ran.";
+  if (predicate.execution.status === "executed") return "Allowed. The call was forwarded.";
   if (predicate.execution.status === "denied") return "Denied before it ran.";
   return "The call did not complete.";
 }
@@ -327,17 +283,21 @@ function detail(predicate: ReceiptPredicate): string {
   const execution = predicate.execution;
   switch (execution.status) {
     case "executed":
-      if (predicate.tool.name === "stripe.refund") {
-        return `A ${pounds(predicate.request.args.amount)} refund was forwarded. The gateway had already looked the customer up itself.`;
+      if (predicate.tool.name === "Bash") return "The policy allowed the command. The stand-in recorded an answer and did not run a shell.";
+      if (predicate.tool.name === "Read") return "The read is inside the grant. The stand-in returned a sample file and did not read this machine.";
+      return "The gateway forwarded this call to the stand-in. Nothing was run on this machine.";
+    case "denied": {
+      const reason = asText(execution.reason, "");
+      if (reason.startsWith("policy")) {
+        const text = reasonOfRule(reason.split(",")[0]!.trim(), policyReasons(POLICY));
+        if (text !== reason) return `${text}. The command was not run.`;
       }
-      if (predicate.tool.name === "customer.lookup") return "The lookup is inside the grant, and the policy permits it.";
-      return "The gateway forwarded this call.";
-    case "denied":
-      return asText(execution.reason, "The policy denied this call.");
+      return reason || "The policy denied this call.";
+    }
     case "withheld":
       return asText(execution.reason, "The gateway withheld this call.");
     case "failed":
-      return "The provider reported a failure.";
+      return "The stand-in reported a failure. No shell was run.";
     case "error":
       return asText(execution.error, "The call errored.");
     default: {
@@ -374,7 +334,7 @@ function present(desk: Running, bundle: ReceiptBundle): ReceiptView {
       : "The payload was edited after it was signed. An auditor with the gateway's public key rejects it.",
     checks,
     fields: fieldsOf(predicate),
-    hasAmount: typeof predicate.request.args.amount === "number",
+    hasCommand: typeof predicate.request.args.command === "string",
     logSize: logSize(desk.receiptsDir),
     bundle,
   };
@@ -390,8 +350,6 @@ export async function info(): Promise<DeskInfo> {
     expiresAt: desk.expiresAt,
     policy: desk.policy,
     issuerKeyid: desk.issuerKeyid.slice(0, 12),
-    limitPence: LIMIT_PENCE,
-    customers: CUSTOMERS,
     logSize: logSize(desk.receiptsDir),
     sample: true,
   };
@@ -400,12 +358,16 @@ export async function info(): Promise<DeskInfo> {
 export function act(input: ActInput): Promise<ReceiptView> {
   return exclusive(async () => {
     if (!TOOLS.has(input.tool)) throw new Error("unknown tool");
-    const needsCustomer = input.tool !== "stripe.payout";
-    if (needsCustomer && !input.customerId) throw new Error("customer is required");
-    if (input.tool !== "customer.lookup" && typeof input.amountPence !== "number") throw new Error("amount is required");
     const args: Record<string, unknown> = {};
-    if (input.customerId) args.customer_id = input.customerId;
-    if (typeof input.amountPence === "number") args.amount = input.amountPence;
+    if (input.tool === "Bash") {
+      if (!input.command) throw new Error("command is required");
+      args.command = input.command;
+    } else if (input.tool === "Read") {
+      if (!input.path) throw new Error("path is required");
+      args.path = input.path;
+    } else {
+      args.url = "https://example.com/status";
+    }
     const desk = await openDesk();
     const result = await desk.gateway.handleCall({
       name: input.tool,
@@ -422,7 +384,7 @@ export function act(input: ActInput): Promise<ReceiptView> {
 export function verifySaved(bundle: unknown, tamper: boolean): Promise<ReceiptView> {
   return exclusive(async () => {
     if (!isBundle(bundle)) throw new Error("that is not a receipt");
-    const next = tamper ? rewriteAmount(bundle) : bundle;
+    const next = tamper ? rewriteCommand(bundle) : bundle;
     const desk = await openDesk();
     return present(desk, next);
   });
@@ -437,11 +399,11 @@ function isBundle(value: unknown): value is ReceiptBundle {
   return typeof payload === "string" && payload.length > 0 && payload.length < 200_000 && Array.isArray(signatures);
 }
 
-function rewriteAmount(bundle: ReceiptBundle): ReceiptBundle {
+function rewriteCommand(bundle: ReceiptBundle): ReceiptBundle {
   const statement = statementOf(bundle);
   const args = statement.predicate.request.args;
-  if (typeof args.amount !== "number") throw new Error("this receipt has no amount to change");
-  args.amount = 500;
+  if (typeof args.command !== "string") throw new Error("this receipt has no command to change");
+  args.command = args.command === "git status" ? "git status --short" : "git status";
   const payload = Buffer.from(JSON.stringify(statement)).toString("base64");
   return { ...bundle, envelope: { ...bundle.envelope, payload } };
 }
@@ -453,6 +415,6 @@ export async function closeDesk(): Promise<void> {
   if (!pending) return;
   const desk = await pending;
   await desk.gateway.close();
-  await new Promise<void>((resolve) => desk.bank.close(() => resolve()));
+  await new Promise<void>((resolve) => desk.upstream.close(() => resolve()));
   rmSync(desk.dir, { recursive: true, force: true });
 }

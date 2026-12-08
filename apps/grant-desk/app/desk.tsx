@@ -6,39 +6,34 @@ import type { ActInput, DeskInfo, ReceiptView, ToolName } from "@/lib/view";
 type Scenario = {
   id: string;
   title: string;
-  who: string;
   note: string;
   input: ActInput;
 };
 
 const SCENARIOS: Scenario[] = [
   {
-    id: "ok",
-    title: "Refund £500",
-    who: "Alex Rivera, verified",
-    note: "Under the limit",
-    input: { tool: "stripe.refund", customerId: "cust_123", amountPence: 50_000 },
+    id: "status",
+    title: "git status",
+    note: "Allowed by the policy",
+    input: { tool: "Bash", command: "git status" },
   },
   {
-    id: "limit",
-    title: "Refund £5,000",
-    who: "Alex Rivera, verified",
-    note: "Over the £1,000 limit",
-    input: { tool: "stripe.refund", customerId: "cust_123", amountPence: 500_000 },
+    id: "force",
+    title: "git push --force origin main",
+    note: "Force push rewrites shared history",
+    input: { tool: "Bash", command: "git push --force origin main" },
   },
   {
-    id: "unverified",
-    title: "Refund £500",
-    who: "Sam Okonkwo, not verified",
-    note: "The gateway looks the customer up",
-    input: { tool: "stripe.refund", customerId: "cust_999", amountPence: 50_000 },
+    id: "destroy",
+    title: "terraform destroy -auto-approve",
+    note: "Deletes infrastructure",
+    input: { tool: "Bash", command: "terraform destroy -auto-approve" },
   },
   {
-    id: "payout",
-    title: "Payout £200",
-    who: "The provider would take it",
+    id: "fetch",
+    title: "WebFetch",
     note: "Outside the signed grant",
-    input: { tool: "stripe.payout", amountPence: 20_000 },
+    input: { tool: "WebFetch" },
   },
 ];
 
@@ -46,15 +41,6 @@ type Run = { view: ReceiptView; tamper: ReceiptView | null };
 
 function when(iso: string): string {
   return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).format(new Date(iso));
-}
-
-function poundsInput(raw: string): number | null {
-  const text = raw.trim();
-  if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
-  const [whole, frac = ""] = text.split(".");
-  const pence = Number(whole) * 100 + Number(frac.padEnd(2, "0"));
-  if (!Number.isSafeInteger(pence) || pence > 100_000_000) return null;
-  return pence;
 }
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
@@ -75,9 +61,9 @@ export function Desk() {
   const [formError, setFormError] = useState("");
   const [active, setActive] = useState("");
   const [run, setRun] = useState<Run | null>(null);
-  const [tool, setTool] = useState<ToolName>("stripe.refund");
-  const [customerId, setCustomerId] = useState("cust_123");
-  const [pounds, setPounds] = useState("500.00");
+  const [tool, setTool] = useState<ToolName>("Bash");
+  const [command, setCommand] = useState("git status");
+  const [path, setPath] = useState("README.md");
 
   useEffect(() => {
     let gone = false;
@@ -115,17 +101,12 @@ export function Desk() {
 
   function onCompose(event: React.FormEvent) {
     event.preventDefault();
-    const amountPence = tool === "customer.lookup" ? undefined : poundsInput(pounds);
-    if (amountPence === null) {
-      setFormError("Enter a pound amount with at most two decimal places.");
+    if (tool === "Bash" && command.trim().length === 0) {
+      setFormError("Name the command.");
       return;
     }
     void call(
-      {
-        tool,
-        ...(tool === "stripe.payout" ? {} : { customerId }),
-        ...(amountPence === undefined ? {} : { amountPence }),
-      },
+      tool === "Bash" ? { tool, command: command.trim() } : tool === "Read" ? { tool, path } : { tool },
       "custom",
     );
   }
@@ -152,9 +133,9 @@ export function Desk() {
         <div>
           <p className="kicker">agent-custody</p>
           <h1>Grant desk</h1>
-          <p className="lede">A person signed this agent's grant. The policy runs before the payment. Each call leaves a receipt.</p>
+          <p className="lede">A person signed this coding agent's grant. The policy runs before the command. Each call leaves a receipt.</p>
         </div>
-        <p className="sample">Sample customers and a stand-in payments API. The grant, the policy decision, and the signature are real.</p>
+        <p className="sample">No payments. The shell is a stand-in: a denied command is not run, and an allowed command is recorded and not run on this machine either.</p>
       </header>
 
       {loadError ? <p className="error">{loadError}</p> : null}
@@ -173,7 +154,7 @@ export function Desk() {
               </dl>
               <ul className="scopes">
                 {desk.scopes.map((scope) => <li key={scope}>{scope}</li>)}
-                <li className="missing">stripe.payout is not in the grant</li>
+                <li className="missing">WebFetch is not in the grant</li>
               </ul>
               <pre className="policy">{desk.policy}</pre>
             </>
@@ -196,7 +177,6 @@ export function Desk() {
               >
                 <strong>{scenario.title}</strong>
                 <span className="note">{scenario.note}</span>
-                <span className="who">{scenario.who}</span>
               </button>
             ))}
           </div>
@@ -204,30 +184,26 @@ export function Desk() {
             <label>
               Tool
               <select value={tool} onChange={(event) => setTool(event.target.value as ToolName)}>
-                <option value="stripe.refund">stripe.refund</option>
-                <option value="stripe.payout">stripe.payout</option>
-                <option value="customer.lookup">customer.lookup</option>
+                <option value="Bash">Bash</option>
+                <option value="Read">Read</option>
+                <option value="WebFetch">WebFetch</option>
               </select>
             </label>
-            {tool === "stripe.payout" ? null : (
+            {tool === "Bash" ? (
               <label>
-                Customer
-                <select value={customerId} onChange={(event) => setCustomerId(event.target.value)}>
-                  {(desk?.customers ?? []).map((customer) => (
-                    <option key={customer.id} value={customer.id}>
-                      {customer.name} · {customer.verified ? "verified" : "not verified"}
-                    </option>
-                  ))}
-                  {desk ? null : <option value="cust_123">Alex Rivera · verified</option>}
+                Command
+                <input value={command} onChange={(event) => setCommand(event.target.value)} spellCheck={false} />
+              </label>
+            ) : null}
+            {tool === "Read" ? (
+              <label>
+                File
+                <select value={path} onChange={(event) => setPath(event.target.value)}>
+                  <option value="README.md">README.md</option>
+                  <option value="package.json">package.json</option>
                 </select>
               </label>
-            )}
-            {tool === "customer.lookup" ? null : (
-              <label>
-                Amount in pounds
-                <input inputMode="decimal" value={pounds} onChange={(event) => setPounds(event.target.value)} />
-              </label>
-            )}
+            ) : null}
             <button className="run" type="submit" disabled={busy !== "" || !desk}>
               {busy === "custom" ? "Checking…" : "Run this call"}
             </button>
@@ -241,9 +217,9 @@ export function Desk() {
             {busy && busy !== "tamper" ? <p className="waiting">Checking the grant and the policy…</p> : null}
             {run ? <Slip view={run.view} /> : busy ? null : <p className="waiting">Run a call. The receipt shows what was allowed, what was refused, and whether the signature holds.</p>}
           </div>
-          {run?.view.hasAmount && run.view.verified ? (
+          {run?.view.hasCommand && run.view.verified ? (
             <button className="tamper" type="button" disabled={busy !== ""} onClick={() => void tamper()}>
-              {busy === "tamper" ? "Checking the edit…" : "Change the signed amount to £5 and verify again"}
+              {busy === "tamper" ? "Checking the edit…" : "Change the signed command and verify again"}
             </button>
           ) : null}
           {run?.tamper ? (
