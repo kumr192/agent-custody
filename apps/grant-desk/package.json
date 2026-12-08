@@ -1,0 +1,27 @@
+{
+  "name": "grant-desk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Try a support agent's calls against a signed grant and a Cedar policy, and read the receipt.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "smoke": "tsx scripts/smoke.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@agent-custody/receipts": "0.16.0",
+    "next": "15.5.29",
+    "react": "19.2.1",
+    "react-dom": "19.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.3",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "tsx": "4.21.0",
+    "typescript": "5.9.3"
+  }
+}

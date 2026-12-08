@@ -328,6 +328,7 @@ packages/python/      the Python client package: agent_custody, tests run with u
 packages/state/       the state package: src, test, examples
 deploy/               containers for the log, the witness, and the gateway: compose files, Kubernetes manifests, and the runbook
 site/                 the website, generated from this repository's markdown by VitePress
+apps/grant-desk/      a Next.js desk: try a support agent's calls against a signed grant and read the receipt
 spec/lean/            a Lean 4 model of the verifier's core with machine-checked proofs and a differential fuzzer; not shipped
 ```
 
